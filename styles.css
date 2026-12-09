@@ -182,6 +182,8 @@ button { cursor: pointer; }
 .dialog p { margin: 0 0 18px; color: var(--muted); white-space: pre-line; }
 .dialog .row { display: flex; gap: 10px; }
 .dialog .row .btn { flex: 1; }
+.dialog .row.col { flex-direction: column-reverse; }
+.seg button:disabled { opacity: .4; cursor: default; }
 
 /* Formulaires */
 .field { margin-bottom: 14px; }

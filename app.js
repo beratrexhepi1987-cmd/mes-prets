@@ -6,12 +6,13 @@
   'use strict';
 
   var APP_ID = 'mes-prets';
-  var APP_VERSION = '1.1.0';
+  var APP_VERSION = '1.1.1';
   var SCHEMA_VERSION = 2; // 2 : ajout des prêts complémentaires (advances)
   var KEY_DATA = 'mesprets.data';
   var KEY_PREV = 'mesprets.data.prev';        // copie de l'état précédent (filet de sécurité)
   var KEY_PRERESTORE = 'mesprets.prerestore'; // état avant la dernière restauration
   var KEY_SETTINGS = 'mesprets.settings';
+  var KEY_CORRUPT = 'mesprets.corrupt';       // copie brute de données illisibles (jamais effacée automatiquement)
   var CURRENCIES = ['CHF', 'EUR'];
   var MAX_CENTS = 100000000000; // 1 milliard
 
@@ -28,7 +29,14 @@
   }
   function pad(n) { return (n < 10 ? '0' : '') + n; }
   function todayISO() { var d = new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
-  function isISODate(s) { return typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !isNaN(new Date(s + 'T00:00:00').getTime()); }
+  function isISODate(s) {
+    if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+    var y = +s.slice(0, 4), m = +s.slice(5, 7), d = +s.slice(8, 10);
+    if (y < 1900 || y > 2999 || m < 1 || m > 12 || d < 1) return false;
+    var dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  }
+  function normName(n) { return String(n || '').normalize('NFC').trim().replace(/\s+/g, ' ').toLocaleLowerCase('fr'); }
   var MONTHS = ['janv.', 'févr.', 'mars', 'avr.', 'mai', 'juin', 'juil.', 'août', 'sept.', 'oct.', 'nov.', 'déc.'];
   function fmtDate(iso) {
     if (!iso) return '—';
@@ -147,33 +155,65 @@
   }
 
   var data, settings, storageOk = true;
+  var storageLocked = false; // true si aucune donnée locale n'est lisible : rien n'est écrit tant que l'utilisateur n'a pas choisi
+  var loadNotice = null;
+  var lastGood = null; // dernier état réellement enregistré (ou chargé)
 
-  function load() {
+  // Lit une source indépendamment des autres : une erreur sur l'une n'empêche jamais la lecture de l'autre.
+  function readSource(key) {
+    var raw;
+    try { raw = localStorage.getItem(key); } catch (e) { return { state: 'invalid', raw: null }; }
+    if (raw == null) return { state: 'absent' };
     try {
-      var raw = localStorage.getItem(KEY_DATA);
-      if (raw) {
-        var d = migrate(JSON.parse(raw));
-        if (validateData(d).length === 0) return d;
-        console.warn('Données principales invalides, tentative avec la copie de secours');
-      }
-      var prev = localStorage.getItem(KEY_PREV);
-      if (prev) { var p = migrate(JSON.parse(prev)); if (validateData(p).length === 0) return p; }
-    } catch (e) { console.error(e); }
+      var d = migrate(JSON.parse(raw));
+      return validateData(d).length === 0 ? { state: 'ok', data: normalize(d), raw: raw } : { state: 'invalid', raw: raw };
+    } catch (e) { return { state: 'invalid', raw: raw }; }
+  }
+  function quarantine(raw) {
+    if (raw == null) return;
+    try { if (localStorage.getItem(KEY_CORRUPT) == null) localStorage.setItem(KEY_CORRUPT, raw); } catch (e) {}
+  }
+  function load() {
+    storageLocked = false; loadNotice = null;
+    var main = readSource(KEY_DATA);
+    if (main.state === 'ok') return main.data;
+    var prev = readSource(KEY_PREV);
+    if (main.state === 'invalid') {
+      quarantine(main.raw);
+      if (prev.state === 'ok') { loadNotice = 'recovered'; return prev.data; }
+      storageLocked = true; loadNotice = 'locked'; return emptyData();
+    }
+    // Données principales absentes
+    if (prev.state === 'ok') { loadNotice = 'recovered'; return prev.data; }
+    if (prev.state === 'invalid') { quarantine(prev.raw); storageLocked = true; loadNotice = 'locked'; return emptyData(); }
     return emptyData();
   }
+  // Invariant : un prêt qui présente encore un solde n'est jamais archivé (il reste dans la synthèse).
+  function normalize(d) {
+    var saved = data; data = d;
+    try { d.loans.forEach(function (l) { if (l.archived && stats(l).remaining > 0) l.archived = false; }); }
+    finally { data = saved; }
+    return d;
+  }
   function save() {
+    if (storageLocked) { toast('Données locales illisibles : restaurez une sauvegarde avant toute modification.', true); return false; }
+    normalize(data);
     data.meta.updatedAt = new Date().toISOString();
     data.meta.appVersion = APP_VERSION;
     try {
-      var cur = localStorage.getItem(KEY_DATA);
-      if (cur) localStorage.setItem(KEY_PREV, cur);
+      // La copie de secours n'est remplacée que par un état principal valide
+      var cur = readSource(KEY_DATA);
+      if (cur.state === 'ok') localStorage.setItem(KEY_PREV, cur.raw);
       localStorage.setItem(KEY_DATA, JSON.stringify(data));
       storageOk = true;
+      lastGood = JSON.stringify(data);
       requestPersist();
       return true;
     } catch (e) {
       storageOk = false;
-      toast('Échec de l’enregistrement local ! Exportez une sauvegarde.', true);
+      // Rien n'a été perdu : on revient au dernier état réellement enregistré
+      if (lastGood) data = JSON.parse(lastGood);
+      toast('Échec de l\u2019enregistrement : la modification n\u2019a pas été enregistrée. Vos données précédentes sont intactes.', true);
       return false;
     }
   }
@@ -253,7 +293,8 @@
     return new Promise(function (resolve) {
       var c = $('#confirm');
       c.innerHTML = '<h2>' + esc(opts.title) + '</h2><p>' + esc(opts.text) + '</p>' +
-        '<div class="row">' + (opts.info ? '' : '<button class="btn" data-a="no">' + esc(opts.cancel || 'Annuler') + '</button>') +
+        '<div class="row' + (opts.extra ? ' col' : '') + '">' + (opts.info ? '' : '<button class="btn" data-a="no">' + esc(opts.cancel || 'Annuler') + '</button>') +
+        (opts.extra ? '<button class="btn" data-a="' + esc(opts.extra.a) + '">' + esc(opts.extra.label) + '</button>' : '') +
         '<button class="btn ' + (opts.danger ? 'btn-danger' : 'btn-primary') + '" data-a="yes">' + esc(opts.ok || 'Confirmer') + '</button></div>';
       $('#confirm-layer').hidden = false;
       confirmCb = resolve;
@@ -266,7 +307,7 @@
   }
   $('#confirm-layer').addEventListener('click', function (e) {
     var b = e.target.closest('[data-a]');
-    if (b) hideConfirm(b.dataset.a === 'yes');
+    if (b) hideConfirm(b.dataset.a === 'yes' ? true : b.dataset.a === 'no' ? false : b.dataset.a);
     else if (e.target.classList.contains('backdrop')) hideConfirm(false);
   });
 
@@ -295,8 +336,32 @@
   // ---------- Rendu ----------
   var showArchived = false, showSettled = true;
 
+  function renderLocked() {
+    $('#topbar').innerHTML = '<h1>Mes Prêts</h1>';
+    $('#bottombar').innerHTML = '';
+    $('#view').innerHTML = '<div class="empty"><div class="em">⚠️</div><h2>Données locales illisibles</h2><p>Les données enregistrées sur ce téléphone sont endommagées et aucune copie de secours n\u2019est exploitable. Elles n\u2019ont pas été effacées.</p></div>' +
+      '<button class="btn btn-primary btn-block" id="lk-restore" style="margin-bottom:10px">Restaurer depuis un fichier de sauvegarde…</button>' +
+      '<button class="btn btn-block" id="lk-raw" style="margin-bottom:10px">Télécharger les données endommagées</button>' +
+      '<button class="btn btn-danger btn-block" id="lk-reset">Repartir d\u2019un registre vide</button>';
+    $('#view').onclick = null;
+    $('#lk-restore').onclick = function () { $('#file-input').value = ''; $('#file-input').click(); };
+    $('#lk-raw').onclick = function () {
+      var raw = null; try { raw = localStorage.getItem(KEY_CORRUPT) || localStorage.getItem(KEY_DATA); } catch (e) {}
+      var blob = new Blob([raw || ''], { type: 'text/plain' }), url = URL.createObjectURL(blob);
+      var a = document.createElement('a'); a.href = url; a.download = 'mes-prets-donnees-endommagees.txt'; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+    };
+    $('#lk-reset').onclick = function () {
+      confirmDialog({ title: 'Repartir d\u2019un registre vide ?', text: 'Le registre actuel, illisible, sera remplacé par un registre vide. Une copie brute reste conservée sur le téléphone.', ok: 'Repartir de zéro', danger: true }).then(function (ok) {
+        if (!ok) return;
+        storageLocked = false; data = emptyData(); save(); render();
+      });
+    };
+  }
+
   function render() {
     applyTheme();
+    if (storageLocked) return renderLocked();
     var r = route();
     if (r.name === 'loan') {
       var l = loanById(r.id);
@@ -432,6 +497,7 @@
     };
     $('#btn-edit').onclick = function () { openLoanForm(l.id); };
     $('#btn-archive').onclick = function () {
+      if (!l.archived && !s.settled) return toast('Archivage impossible : il reste ' + fmtAmount(s.remaining, l.currency) + ' à récupérer.', true);
       l.archived = !l.archived; l.updatedAt = new Date().toISOString();
       if (save()) toast(l.archived ? 'Prêt archivé' : 'Prêt désarchivé');
       render();
@@ -464,9 +530,11 @@
     var cur = l ? l.currency : (settings.lastCurrency || 'CHF');
     var paidAfter = l ? stats(l).repaid - l.priorRepaid : 0;
     var advSum = l ? stats(l).lent - l.principal : 0;
+    var curLocked = !!l && (stats(l).payments.length + stats(l).advances.length) > 0;
     var html = '<h2>' + (l ? 'Modifier le prêt' : 'Nouveau prêt') + '</h2><form id="loan-form" novalidate autocomplete="off">' +
       '<div class="field"><label for="f-name">Emprunteur (nom ou surnom)</label><input class="input" id="f-name" maxlength="60" required value="' + esc(l ? l.borrower : '') + '" placeholder="Ex. : Cousin Marc"></div>' +
-      '<div class="field"><span class="lbl">Devise</span><div class="seg" id="f-cur">' + CURRENCIES.map(function (c) { return '<button type="button" data-cur="' + c + '" aria-pressed="' + (c === cur) + '">' + c + '</button>'; }).join('') + '</div></div>' +
+      '<div class="field"><span class="lbl">Devise</span><div class="seg" id="f-cur">' + CURRENCIES.map(function (c) { return '<button type="button" data-cur="' + c + '" aria-pressed="' + (c === cur) + '"' + (curLocked && c !== cur ? ' disabled' : '') + '>' + c + '</button>'; }).join('') + '</div>' +
+      (curLocked ? '<div class="hint">Devise verrouillée : ce prêt comporte déjà des opérations en ' + cur + '.</div>' : '') + '</div>' +
       '<div class="field"><label for="f-amount">' + (l ? 'Montant du prêt initial' : 'Montant prêté') + '</label><div class="amount-wrap"><input class="input input-amount num" id="f-amount" inputmode="decimal" placeholder="0.00" value="' + (l ? amountToInput(l.principal) : '') + '"><span class="cur" data-curlabel>' + cur + '</span></div></div>' +
       '<div class="field"><label for="f-prior">Déjà remboursé avant le suivi (facultatif)</label><div class="amount-wrap"><input class="input num" id="f-prior" inputmode="decimal" placeholder="0.00" value="' + (l ? amountToInput(l.priorRepaid) : '') + '"><span class="cur" data-curlabel>' + cur + '</span></div></div>' +
       '<div class="field"><label for="f-date">Date du prêt (facultative)</label><input class="input" type="date" id="f-date" value="' + esc(l && l.date ? l.date : '') + '" max="' + todayISO() + '"></div>' +
@@ -475,9 +543,9 @@
       '<div class="form-actions"><button type="button" class="btn" data-cancel>Annuler</button><button type="submit" class="btn btn-primary" id="f-submit">' + (l ? 'Enregistrer' : 'Créer le prêt') + '</button></div></form>';
 
     openSheet(html, function (root) {
-      var form = $('#loan-form', root), busy = false;
+      var form = $('#loan-form', root), busy = false, dupConfirmed = false;
       $('#f-cur', root).onclick = function (e) {
-        var b = e.target.closest('[data-cur]'); if (!b) return;
+        var b = e.target.closest('[data-cur]'); if (!b || curLocked) return;
         cur = b.dataset.cur;
         root.querySelectorAll('[data-cur]').forEach(function (x) { x.setAttribute('aria-pressed', x === b); });
         root.querySelectorAll('[data-curlabel]').forEach(function (x) { x.textContent = cur; });
@@ -499,9 +567,22 @@
         else if (!(amount > 0)) { msg = 'Montant prêté invalide (ex. : 10000 ou 10000.50).'; $('#f-amount', root).classList.add('invalid'); }
         else if (isNaN(prior)) { msg = 'Montant déjà remboursé invalide.'; $('#f-prior', root).classList.add('invalid'); }
         else if (prior + paidAfter > amount + advSum) { msg = l && paidAfter ? 'Le montant prêté ne peut pas être inférieur au total déjà remboursé (' + fmtAmount(prior + paidAfter, cur) + ').' : 'Le montant déjà remboursé dépasse le montant prêté.'; $('#f-prior', root).classList.add('invalid'); }
-        else if (date && !isISODate(date)) { msg = 'Date invalide.'; }
+        else if (date && !isISODate(date)) { msg = 'Date invalide.'; $('#f-date', root).classList.add('invalid'); }
+        else if (curLocked && cur !== l.currency) { msg = 'La devise ne peut pas être modifiée : ce prêt comporte déjà des opérations.'; }
         if (msg) { err.textContent = msg; err.hidden = false; return; }
         busy = true; $('#f-submit', root).disabled = true;
+        // 4. Doublon d'emprunteur (même nom, même devise, y compris soldés/archivés)
+        if (!l && !dupConfirmed) {
+          var dup = data.loans.find(function (x) { return x.currency === cur && normName(x.borrower) === normName(name); });
+          if (dup) {
+            return confirmDialog({ title: 'Emprunteur déjà existant', text: '« ' + dup.borrower + ' » existe déjà en ' + cur + (dup.archived ? ' (archivé)' : stats(dup).settled ? ' (soldé)' : '') + '.\nPour lui prêter de nouveau, ouvrez sa fiche et utilisez « Prêter à nouveau ».\nS\u2019il s\u2019agit d\u2019une autre personne portant le même nom, confirmez la création.',
+              ok: 'Ouvrir sa fiche', extra: { a: 'create', label: 'Créer un autre emprunteur' } }).then(function (r) {
+              if (r === true) { closeSheet().then(function () { go('#/pret/' + encodeURIComponent(dup.id)); }); return; }
+              busy = false; $('#f-submit', root).disabled = false;
+              if (r === 'create') { dupConfirmed = true; form.requestSubmit ? form.requestSubmit() : form.onsubmit({ preventDefault: function () {} }); }
+            });
+          }
+        }
         var now = new Date().toISOString();
         var target = l;
         if (l) {
@@ -733,21 +814,27 @@
     try { d = JSON.parse(text); } catch (e) { return toast('Fichier invalide : ce n’est pas un JSON lisible.', true); }
     var errs = validateData(d);
     if (errs.length) {
-      return confirmDialog({ title: 'Restauration impossible', text: 'Le fichier « ' + fileName + ' » a été refusé :\n• ' + errs.join('\n• ') + '\n\nVos données actuelles n’ont pas été modifiées.', ok: 'OK', cancel: 'Fermer' });
+      return confirmDialog({ title: 'Restauration impossible', text: 'Le fichier « ' + fileName + ' » a été refusé :\n• ' + errs.join('\n• ') + '\n\nVos données actuelles n\u2019ont pas été modifiées.', ok: 'Compris', info: true });
     }
-    d = migrate(d);
+    d = normalize(migrate(d));
     var curTxt = data.loans.length + ' prêt(s) et ' + data.payments.length + ' remboursement(s)';
     var newTxt = d.loans.length + ' prêt(s) et ' + d.payments.length + ' remboursement(s)';
     var text = 'Sauvegarde du ' + (d.exportedAt ? fmtDateTime(d.exportedAt) : 'date inconnue') + ' : ' + newTxt + '.\n\n' +
       (data.loans.length ? 'Vos données actuelles (' + curTxt + ') seront REMPLACÉES. Une copie est conservée et la restauration pourra être annulée depuis les réglages.' : 'Aucune donnée actuelle ne sera perdue.');
     confirmDialog({ title: 'Restaurer cette sauvegarde ?', text: text, ok: 'Restaurer', danger: data.loans.length > 0 }).then(function (ok) {
       if (!ok) return;
-      try { localStorage.setItem(KEY_PRERESTORE, JSON.stringify(data)); } catch (e) { return toast('Impossible de conserver une copie de sécurité : restauration annulée.', true); }
+      if (!storageLocked) {
+        try { localStorage.setItem(KEY_PRERESTORE, JSON.stringify(data)); } catch (e) { return toast('Impossible de conserver une copie de sécurité : restauration annulée.', true); }
+      }
       delete d.exportedAt; delete d.appVersion;
       d.meta = d.meta || {};
-      data = d;
+      var before = data, wasLocked = storageLocked;
+      data = d; storageLocked = false;
       if (save()) {
         closeSheet().then(function () { history.replaceState(null, '', '#/'); render(); toast('Sauvegarde restaurée ✓'); });
+      } else {
+        data = before; storageLocked = wasLocked; render();
+        toast('Restauration échouée : vos données actuelles sont conservées.', true);
       }
     });
   }
@@ -758,7 +845,9 @@
       try {
         var prev = migrate(JSON.parse(localStorage.getItem(KEY_PRERESTORE)));
         if (validateData(prev).length) throw new Error('invalid');
-        data = prev; save(); localStorage.removeItem(KEY_PRERESTORE);
+        var before = data; data = normalize(prev);
+        if (!save()) { data = before; return; }
+        localStorage.removeItem(KEY_PRERESTORE);
         closeSheet().then(function () { history.replaceState(null, '', '#/'); render(); toast('Données précédentes rétablies'); });
       } catch (e) { toast('Copie de sécurité illisible.', true); }
     });
@@ -766,13 +855,16 @@
 
   // Synchronise si les données changent dans un autre onglet
   window.addEventListener('storage', function (e) {
-    if (e.key === KEY_DATA) { data = load(); if (!sheetOpen) render(); }
+    if (e.key === KEY_DATA) { data = load(); lastGood = JSON.stringify(data); if (!sheetOpen) render(); }
   });
   if (window.matchMedia) matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
 
   // ---------- Démarrage ----------
   settings = loadSettings();
-  data = load();
+  data = load(); lastGood = JSON.stringify(data);
+  if (loadNotice === 'recovered') setTimeout(function () {
+    confirmDialog({ title: 'Données récupérées', text: 'Les données principales étaient illisibles. La copie de secours (état précédant le dernier enregistrement) a été récupérée automatiquement.\nVérifiez votre dernière opération, puis exportez une sauvegarde.', ok: 'Compris', info: true });
+  }, 0);
   if (history.state && history.state.sheet) history.replaceState(null, '', location.hash || '#/');
   render();
 
@@ -790,5 +882,5 @@
   }
 
   // Expose pour les tests automatisés uniquement
-  window.__mesPrets = { parseAmount: parseAmount, validateData: validateData, getData: function () { return data; }, restoreFromText: restoreFromText, version: APP_VERSION };
+  window.__mesPrets = { isISODate: isISODate, parseAmount: parseAmount, validateData: validateData, getData: function () { return data; }, restoreFromText: restoreFromText, version: APP_VERSION };
 })();

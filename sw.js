@@ -1,12 +1,12 @@
 /* Mes Prêts — service worker : mise en cache de l'application pour le mode hors connexion.
  * Les données (localStorage) ne passent jamais par ici et ne sont jamais envoyées.
  * Pour publier une mise à jour : modifier les fichiers puis incrémenter CACHE. */
-var CACHE = 'mes-prets-v1.1.0';
+var CACHE = 'mes-prets-v1.1.1';
 var ASSETS = ['./', './index.html', './styles.css', './app.js', './manifest.webmanifest',
   './icons/icon.svg', './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png'];
 
 self.addEventListener('install', function (e) {
-  e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(ASSETS); }).then(function () { return self.skipWaiting(); }));
+  e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(ASSETS.map(function (u) { return new Request(u, { cache: 'reload' }); })); }).then(function () { return self.skipWaiting(); }));
 });
 self.addEventListener('activate', function (e) {
   e.waitUntil(caches.keys().then(function (keys) {

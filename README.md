@@ -1,7 +1,16 @@
-# Mes Prêts — V1.1
+# Mes Prêts — V1.1.1
 
 Petite application personnelle (PWA) de suivi des prêts accordés à des proches.
 100 % locale : aucune donnée n'est envoyée sur Internet, aucun compte, aucune API externe.
+
+## Corrections V1.1.1
+
+- Récupération automatique de la copie de secours si les données principales sont illisibles (avec avertissement) ; écran de récupération si aucune copie n'est exploitable, sans rien écraser.
+- Un échec d'enregistrement ou de restauration ne modifie pas les données déjà enregistrées.
+- Devise verrouillée dès qu'un prêt comporte des opérations.
+- Archivage réservé aux prêts entièrement remboursés.
+- Détection des emprunteurs en double (même nom, même devise), avec création possible d'un homonyme après confirmation.
+- Validation stricte des dates (ex. 31 février refusé), à la saisie et à la restauration.
 
 ## Nouveautés V1.1
 

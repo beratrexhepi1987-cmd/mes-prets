@@ -1,7 +1,7 @@
 // Tests de bout en bout — Mes Prêts V1.0 (données fictives uniquement)
 const { chromium } = require('playwright');
 const fs = require('fs'); const path = require('path'); const os = require('os');
-const URL = 'http://localhost:8765/';
+const URL = process.env.APP_URL || 'http://localhost:8765/';
 const SHOTS = process.argv[2] || '/tmp/shots';
 fs.mkdirSync(SHOTS, { recursive: true });
 const results = [];
@@ -259,7 +259,10 @@ function check(name, cond, detail) { results.push({ name, ok: !!cond, detail: de
   // 10. Archivage
   await page.click(`[data-open="${chloe}"]`); await page.waitForSelector('#btn-archive');
   await page.click('#btn-archive');
-  check('Archivage d’un prêt', (await D()).loans.find(l => l.id === chloe).archived === true);
+  check('V1.1.1 Archivage refusé tant qu’un solde reste dû', (await D()).loans.find(l => l.id === chloe).archived === false && /Archivage impossible/.test(await text('#toast')), await text('#toast'));
+  await page.click('#btn-pay'); await page.fill('#p-amount', '749.50'); await page.click('#p-submit'); await page.waitForSelector('#p-amount', { state: 'detached' });
+  await page.click('#btn-archive');
+  check('Archivage d’un prêt soldé', (await D()).loans.find(l => l.id === chloe).archived === true);
   await page.click('#btn-back'); await page.waitForSelector('#btn-new-loan');
   check('Prêt archivé exclu de la synthèse et regroupé', (await page.isVisible('text=Archivés (1)')) && !(await page.$$eval('.hero', e => e.map(x => x.innerText).join())).includes('11’000'));
 
@@ -283,6 +286,122 @@ function check(name, cond, detail) { results.push({ name, ok: !!cond, detail: de
   await page.screenshot({ path: SHOTS + '/07-detail-sombre.png', fullPage: true });
   await page.reload(); await page.waitForSelector('#d-remaining');
   check('Thème conservé après rechargement', (await page.evaluate(() => document.documentElement.dataset.theme)) === 'dark');
+
+
+  // ================= V1.1.1 : tests des 5 anomalies =================
+  await page.goto(URL + '#/'); await page.waitForSelector('#btn-new-loan');
+  const LS = (k) => page.evaluate(k => localStorage.getItem(k), k);
+  // 5. Dates
+  const dates = await page.evaluate(() => ['2025-02-31', '2025-02-29', '2024-02-29', '2025-04-31', '2025-13-01', '2025-00-10', '2025-12-31'].map(window.__mesPrets.isISODate));
+  check('V1.1.1 Dates impossibles refusées (31.02, 29.02.2025, 31.04, mois 13/00), valides acceptées (29.02.2024, 31.12)', JSON.stringify(dates) === JSON.stringify([false, false, true, false, false, false, true]), JSON.stringify(dates));
+  await page.click('#btn-pay'); await page.waitForSelector('#p-loan');
+  await page.selectOption('#p-loan', alice); await page.fill('#p-amount', '10');
+  await page.evaluate(() => { document.getElementById('p-date').value = '2025-02-31'; });
+  const cntPay = (await D()).payments.length;
+  await page.click('#p-submit');
+  check('V1.1.1 Saisie manuelle : date impossible refusée', (await page.isVisible('#p-error')) && (await D()).payments.length === cntPay, await text('#p-error'));
+  await page.click('[data-cancel]'); await page.waitForSelector('#p-amount', { state: 'detached' });
+  const snapDates = JSON.stringify(await D());
+  for (const [label, mut] of [['remboursement au 31 février', x => { x.payments[0].date = '2025-02-31'; }], ['prêt au 30 février', x => { x.loans[0].date = '2024-02-30'; }], ['prêt complémentaire au 31 avril', x => { x.advances[0].date = '2025-04-31'; }]]) {
+    const bad = JSON.parse(JSON.stringify(exported)); mut(bad);
+    await page.click('#btn-settings'); await page.setInputFiles('#file-input', { name: 'date.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(bad)) });
+    await page.waitForSelector('#confirm-layer:not([hidden])');
+    const msg = await text('#confirm'); await page.click('#confirm [data-a="yes"]');
+    check('V1.1.1 Restauration refusée : ' + label, /date invalide/.test(msg) && JSON.stringify(await D()) === snapDates, msg.slice(0, 120));
+    await page.click('.sheet [data-cancel]'); await page.waitForSelector('#s-import', { state: 'detached' });
+  }
+
+  // 2. Devise verrouillée
+  await page.click(`[data-open="${alice}"]`); await page.waitForSelector('#btn-edit');
+  await page.click('#btn-edit'); await page.waitForSelector('#f-cur');
+  check('V1.1.1 Devise verrouillée si des opérations existent (bouton CHF désactivé)', await page.isDisabled('#f-cur [data-cur="CHF"]') && (await page.isVisible('text=Devise verrouillée')));
+  await page.evaluate(() => document.querySelector('#f-cur [data-cur="CHF"]').click());
+  await page.click('#f-submit'); await page.waitForSelector('#f-amount', { state: 'detached' });
+  check('V1.1.1 Devise inchangée après tentative (EUR)', (await D()).loans.find(l => l.id === alice).currency === 'EUR');
+  // 3. Archivage d'un prêt avec solde
+  await page.click('#btn-archive');
+  check('V1.1.1 Archivage refusé : prêt avec solde (Alice)', (await D()).loans.find(l => l.id === alice).archived === false);
+  await page.click('#btn-back'); await page.waitForSelector('#btn-new-loan');
+  // Prêt sans opération : devise modifiable
+  await page.click('#btn-new-loan'); await page.fill('#f-name', 'Devise (fictif)'); await page.click('[data-cur="EUR"]'); await page.fill('#f-amount', '50'); await page.click('#f-submit');
+  await page.waitForSelector('#btn-edit'); await page.click('#btn-edit'); await page.waitForSelector('#f-cur');
+  const enabled = !(await page.isDisabled('#f-cur [data-cur="CHF"]'));
+  await page.click('#f-cur [data-cur="CHF"]'); await page.click('#f-submit'); await page.waitForSelector('#f-amount', { state: 'detached' });
+  check('V1.1.1 Prêt sans opération : devise modifiable EUR→CHF', enabled && (await D()).loans.find(l => l.borrower === 'Devise (fictif)').currency === 'CHF');
+  await page.click('#btn-back'); await page.waitForSelector('#btn-new-loan');
+
+  // 4. Doublons
+  const nLoans = (await D()).loans.length;
+  await page.click('#btn-new-loan'); await page.fill('#f-name', '  alice   (FICTIF) '); await page.click('[data-cur="EUR"]'); await page.fill('#f-amount', '100'); await page.click('#f-submit');
+  await page.waitForSelector('#confirm-layer:not([hidden])');
+  check('V1.1.1 Doublon détecté (majuscules/espaces ignorés)', /existe déjà en EUR/.test(await text('#confirm')), (await text('#confirm')).slice(0, 80));
+  await page.screenshot({ path: SHOTS + '/09-doublon.png' });
+  await page.click('#confirm [data-a="yes"]'); await page.waitForSelector('#d-remaining');
+  check('V1.1.1 Doublon : « Ouvrir sa fiche » ouvre la fiche existante sans créer', (await page.textContent('#topbar h1')) === 'Alice (fictif)' && (await D()).loans.length === nLoans);
+  await page.click('#btn-back'); await page.waitForSelector('#btn-new-loan');
+  await page.click('#btn-new-loan'); await page.fill('#f-name', 'ALICE (fictif)'); await page.click('[data-cur="EUR"]'); await page.fill('#f-amount', '100'); await page.click('#f-submit');
+  await page.waitForSelector('#confirm-layer:not([hidden])'); await page.click('#confirm [data-a="no"]');
+  check('V1.1.1 Doublon : « Annuler » laisse le formulaire ouvert, rien créé', (await page.isVisible('#f-name')) && (await D()).loans.length === nLoans);
+  await page.click('#f-submit'); await page.waitForSelector('#confirm-layer:not([hidden])'); await page.click('#confirm [data-a="create"]');
+  await page.waitForSelector('#f-amount', { state: 'detached' }); await page.waitForSelector('#d-remaining');
+  check('V1.1.1 Doublon : homonyme créé après confirmation explicite', (await D()).loans.length === nLoans + 1);
+  await page.click('#btn-back'); await page.waitForSelector('#btn-new-loan');
+  await page.click('#btn-new-loan'); await page.fill('#f-name', 'Alice (fictif)'); await page.click('[data-cur="CHF"]'); await page.fill('#f-amount', '100'); await page.click('#f-submit');
+  await page.waitForSelector('#d-remaining');
+  check('V1.1.1 Même nom dans une autre devise : pas d’alerte', (await D()).loans.length === nLoans + 2);
+  // doublon avec un prêt archivé
+  await page.click('#btn-pay'); await page.fill('#p-amount', '100'); await page.click('#p-submit'); await page.waitForSelector('#p-amount', { state: 'detached' });
+  await page.click('#btn-archive'); await page.click('#btn-back'); await page.waitForSelector('#btn-new-loan');
+  await page.click('#btn-new-loan'); await page.fill('#f-name', 'alice (fictif)'); await page.click('[data-cur="CHF"]'); await page.fill('#f-amount', '100'); await page.click('#f-submit');
+  await page.waitForSelector('#confirm-layer:not([hidden])');
+  check('V1.1.1 Doublon détecté parmi les prêts archivés', /\(archivé\)/.test(await text('#confirm')), (await text('#confirm')).slice(0, 80));
+  await page.click('#confirm [data-a="no"]'); await page.click('.sheet [data-cancel]'); await page.waitForSelector('#f-name', { state: 'detached' });
+
+  // 3b. Ancienne sauvegarde avec un prêt archivé non soldé : il revient dans la synthèse
+  const legacy = JSON.parse(JSON.stringify(exported)); legacy.loans.find(l => l.id === alice).archived = true; legacy.schemaVersion = 2;
+  await page.click('#btn-settings'); await page.setInputFiles('#file-input', { name: 'legacy.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(legacy)) });
+  await page.waitForSelector('#confirm-layer:not([hidden])'); await page.click('#confirm [data-a="yes"]'); await page.waitForSelector('#sheet-layer', { state: 'hidden' });
+  const hz = await page.$$eval('.hero', e => e.map(x => x.innerText.replace(/\s/g, ' ')).join(' | '));
+  check('V1.1.1 Ancienne sauvegarde : prêt archivé avec solde réintégré dans la synthèse', (await D()).loans.find(l => l.id === alice).archived === false && hz.includes('EUR 2 PRÊTS 7’749.50'), (await D()).loans.find(l => l.id === alice).archived + ' ' + hz);
+
+  // 1. Récupération : stockage principal corrompu
+  await page.click(`[data-open="${alice}"]`); await page.click('#btn-pay'); await page.fill('#p-amount', '1'); await page.click('#p-submit'); await page.waitForSelector('#p-amount', { state: 'detached' });
+  const prevState = JSON.parse(await LS('mesprets.data.prev'));
+  await page.evaluate(() => { localStorage.setItem('mesprets.data', '{"app":"mes-prets", CORROMPU'); localStorage.removeItem('mesprets.corrupt'); });
+  await page.reload(); await page.waitForSelector('#confirm-layer:not([hidden])');
+  const recMsg = await text('#confirm');
+  check('V1.1.1 Corruption principale : copie de secours récupérée automatiquement', (await D()).payments.length === prevState.payments.length && (await D()).loans.length === prevState.loans.length && (await D()).loans.length > 0);
+  check('V1.1.1 Corruption principale : utilisateur informé', /Données récupérées/.test(recMsg), recMsg.slice(0, 90));
+  check('V1.1.1 Corruption principale : données brutes conservées (non écrasées)', (await LS('mesprets.corrupt')) === '{"app":"mes-prets", CORROMPU');
+  await page.click('#confirm [data-a="yes"]');
+  await page.click('#btn-pay'); await page.fill('#p-amount', '2'); await page.click('#p-submit'); await page.waitForSelector('#p-amount', { state: 'detached' });
+  check('V1.1.1 Après récupération : nouvel enregistrement valide, copie de secours saine', JSON.parse(await LS('mesprets.data')).payments.length === prevState.payments.length + 1 && JSON.parse(await LS('mesprets.data.prev')).app === 'mes-prets');
+  // Les deux sources illisibles
+  await page.evaluate(() => { localStorage.setItem('mesprets.data', 'XXX'); localStorage.setItem('mesprets.data.prev', 'YYY'); localStorage.removeItem('mesprets.corrupt'); });
+  await page.reload(); await page.waitForSelector('#lk-restore');
+  await page.screenshot({ path: SHOTS + '/10-donnees-illisibles.png' });
+  await page.waitForTimeout(400);
+  check('V1.1.1 Aucune copie exploitable : écran de récupération, rien n’est écrasé', (await LS('mesprets.data')) === 'XXX' && (await LS('mesprets.data.prev')) === 'YYY' && !(await page.isVisible('#btn-pay')));
+  await page.setInputFiles('#file-input', exportPath);
+  await page.waitForSelector('#confirm-layer:not([hidden])'); await page.click('#confirm [data-a="yes"]');
+  await page.waitForSelector('#btn-new-loan');
+  check('V1.1.1 Restauration depuis l’écran de récupération', strip(await D()) === strip(exported));
+  // Échec d'enregistrement
+  await page.evaluate(() => { window.__origSet = Storage.prototype.setItem; Storage.prototype.setItem = function (k, v) { if (k === 'mesprets.data') throw new DOMException('QuotaExceededError', 'QuotaExceededError'); return window.__origSet.call(this, k, v); }; });
+  const beforeFail = await LS('mesprets.data'); const nPayFail = (await D()).payments.length;
+  await page.click('#btn-pay'); await page.selectOption('#p-loan', alice); await page.fill('#p-amount', '5'); await page.click('#p-submit'); await page.waitForSelector('#p-amount', { state: 'detached' });
+  check('V1.1.1 Échec d’enregistrement : utilisateur averti', /Échec de l’enregistrement/.test(await text('#toast')), await text('#toast'));
+  check('V1.1.1 Échec d’enregistrement : données stockées intactes et écran cohérent', (await LS('mesprets.data')) === beforeFail && (await D()).payments.length === nPayFail);
+  // Échec de restauration
+  await page.click('#btn-settings'); await page.setInputFiles('#file-input', { name: 'v1.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(v1)) });
+  await page.waitForSelector('#confirm-layer:not([hidden])'); await page.click('#confirm [data-a="yes"]'); await page.waitForTimeout(300);
+  check('V1.1.1 Échec de restauration : données actuelles conservées', (await LS('mesprets.data')) === beforeFail && (await D()).loans.length === exported.loans.length && /Restauration échouée|Échec/.test(await text('#toast')), await text('#toast'));
+  await page.evaluate(() => { Storage.prototype.setItem = window.__origSet; });
+  await page.reload(); await page.waitForSelector('#btn-new-loan');
+  check('V1.1.1 Après rechargement : données identiques à avant l’échec', (await LS('mesprets.data')) === beforeFail && (await D()).payments.length === nPayFail);
+  // Service worker actualisé
+  const cacheKeys = await page.evaluate(() => caches.keys());
+  check('V1.1.1 Cache hors connexion en version 1.1.1', cacheKeys.includes('mes-prets-v1.1.1'), cacheKeys.join(','));
 
   check('Aucune erreur JavaScript', errors.length === 0, errors.join(' ; '));
   await ctx.close();
