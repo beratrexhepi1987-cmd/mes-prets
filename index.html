@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Mes Prêts</title>
+  <meta name="description" content="Suivi personnel des prêts accordés à des proches. Données stockées uniquement sur cet appareil.">
+  <meta name="theme-color" content="#f3f4f8" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0d0f14" media="(prefers-color-scheme: dark)">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="styles.css">
+  <script>
+    // Applique le thème avant le rendu pour éviter un flash
+    try {
+      var t = JSON.parse(localStorage.getItem('mesprets.settings') || '{}').theme;
+      if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+    } catch (e) {}
+  </script>
+</head>
+<body>
+  <div id="app">
+    <header class="topbar" id="topbar"></header>
+    <main id="view" class="view"></main>
+    <nav class="bottombar" id="bottombar"></nav>
+  </div>
+
+  <div id="sheet-layer" class="layer" hidden>
+    <div class="backdrop" data-close></div>
+    <section class="sheet" role="dialog" aria-modal="true" id="sheet"></section>
+  </div>
+
+  <div id="confirm-layer" class="layer layer-center" hidden>
+    <div class="backdrop"></div>
+    <section class="dialog" role="alertdialog" aria-modal="true" id="confirm"></section>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <input type="file" id="file-input" accept="application/json,.json" hidden>
+
+  <noscript>Mes Prêts nécessite JavaScript.</noscript>
+  <script src="app.js"></script>
+</body>
+</html>
